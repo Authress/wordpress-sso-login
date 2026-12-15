@@ -1,6 +1,5 @@
 <?php
 
-use Lcobucci\JWT\Signer\InvalidKeyProvided;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -86,21 +85,17 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 		}
 	}
 
-	private function assertCrashesWithEmptyKeyOutsideTheInvalidTokenException( $token_name ) {
+	private function assertUnsupported( $token_name, $algorithm, $key_type ) {
 		try {
 			$this->decode( $token_name );
 			$this->fail( "$token_name was accepted." );
-		} catch ( InvalidKeyProvided $e ) {
-			$this->assertSame( 'Key cannot be empty', $e->getMessage() );
-			$this->assertSame( [], Authress_Sso_Login_ErrorLog::$errors );
+		} catch ( Authress_Sso_Login_UnsupportedAlgorithmException $e ) {
+			$this->assertInstanceOf( Authress_Sso_Login_InvalidIdTokenException::class, $e );
+			$this->assertSame( $algorithm, $e->algorithm );
+			$this->assertSame( $key_type, $e->key_type );
+			$this->assertSame( sprintf( "Unsupported algorithm '%s' for key type '%s'", $algorithm ?? '(none)', $key_type ), $e->getMessage() );
+			$this->assertSame( [], $this->php_errors );
 		}
-	}
-
-	private function missingXMemberErrors() {
-		return [
-			[ E_WARNING, 'Undefined property: stdClass::$x' ],
-			[ E_DEPRECATED, 'strtr(): Passing null to parameter #1 ($string) of type string is deprecated' ],
-		];
 	}
 
 	public function testEveryFixtureTokenIsCharacterized() {
@@ -128,34 +123,70 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 		$this->assertSame( [], $this->php_errors );
 	}
 
-	public function testWillChangeInPhase1ValidRS256TokenCrashesBecauseTheRsaKeyIsReadAsAnEd25519Key() {
-		$this->assertCrashesWithEmptyKeyOutsideTheInvalidTokenException( 'validRS256With2048BitKey' );
-		$this->assertSame( $this->missingXMemberErrors(), $this->php_errors );
+	/**
+	 * @testWith ["validRS256With2048BitKey"]
+	 *           ["validRS256With3072BitKey"]
+	 */
+	public function testWillChangeInPhase2ValidRS256TokenIsRejectedAsUnsupported( $token_name ) {
+		$this->assertUnsupported( $token_name, 'RS256', 'RSA' );
 	}
 
-	public function testWillChangeInPhase1ValidES256TokenIsRejectedOnlyAsSignerMismatchAfterTheEcXCoordinateIsReadAsAnEd25519Key() {
-		$this->assertRejectedWithLoggedError( 'validES256', self::SIGNER_MISMATCH );
+	public function testValidES256TokenIsRejectedAsUnsupported() {
+		$this->assertUnsupported( 'validES256', 'ES256', 'EC' );
+	}
+
+	/**
+	 * @testWith ["validMlDsa44", "ML-DSA-44"]
+	 *           ["validMlDsa65", "ML-DSA-65"]
+	 *           ["validMlDsa87", "ML-DSA-87"]
+	 */
+	public function testWillChangeInPhase4MlDsaTokenIsRejectedAsUnsupported( $token_name, $algorithm ) {
+		$this->assertUnsupported( $token_name, $algorithm, 'AKP' );
+	}
+
+	/**
+	 * @testWith ["validES384", "ES384"]
+	 *           ["validES512", "ES512"]
+	 *           ["validES384WhenJwkHasNoAlg", null]
+	 *           ["validES512WhenJwkHasNoAlg", null]
+	 */
+	public function testWillChangeInPhase1EcTokenIsRejectedAsUnsupported( $token_name, $algorithm ) {
+		$this->assertUnsupported( $token_name, $algorithm, 'EC' );
+	}
+
+	/**
+	 * @testWith ["validEdDSAWhenJwkHasNoAlg"]
+	 *           ["validRS512WhenJwkHasNoAlg"]
+	 */
+	public function testTokenIsAcceptedWhenTheJwkHasNoAlgByDefaultingFromTheKeyType( $token_name ) {
+		$claims = $this->decode( $token_name );
+
+		$this->assertSame( 'user_fixture', $claims->sub );
 		$this->assertSame( [], $this->php_errors );
 	}
 
-	public function testWillChangeInPhase1ValidMlDsa44TokenCrashesBecauseTheAkpKeyIsReadAsAnEd25519Key() {
-		$this->assertCrashesWithEmptyKeyOutsideTheInvalidTokenException( 'validMlDsa44' );
-		$this->assertSame( $this->missingXMemberErrors(), $this->php_errors );
+	public function testJwkEntriesThatAreNullNotObjectsOrHaveANonStringKidAreIgnored() {
+		$ed_key  = current( array_filter( self::$fixtures->jwks->jwksAllWithAlg->keys, fn ( $key ) => 'ed-1' === $key->kid ) );
+		$options = $this->createMock( Authress_Sso_Login_Options::class );
+		$options->method( 'get' )->with( 'customDomain' )->willReturn( self::$fixtures->issuer );
+		$keys    = [ null, 'not-a-key', (object) [ 'kid' => [ 'ed-1' ], 'kty' => 'OKP' ], $ed_key ];
+		$manager = new JwksStubLoginManager( $this->createMock( Authress_Sso_Login_UsersRepo::class ), $options, $keys );
+
+		$this->assertSame( 'user_fixture', $manager->decode_id_token( self::$fixtures->tokens->validEdDSA->token )->sub );
+		$this->assertSame( [], $this->php_errors );
 	}
 
-	public function testWillChangeInPhase1EdDSATokenIsAcceptedWhenTheJwkHasNoAlgOnlyByFallingIntoTheEdDSABranchWithAWarning() {
-		$claims = $this->decode( 'validEdDSAWhenJwkHasNoAlg' );
+	/**
+	 * @testWith ["not-a-jwt"]
+	 *           [""]
+	 */
+	public function testMalformedIdTokenIsRejectedAsAnInvalidIdToken( $id_token ) {
+		$options = $this->createMock( Authress_Sso_Login_Options::class );
+		$options->method( 'get' )->with( 'customDomain' )->willReturn( self::$fixtures->issuer );
+		$manager = new JwksStubLoginManager( $this->createMock( Authress_Sso_Login_UsersRepo::class ), $options, [] );
 
-		$this->assertSame( 'user_fixture', $claims->sub );
-		$this->assertSame( [ [ E_WARNING, 'Undefined property: stdClass::$alg' ] ], $this->php_errors );
-	}
-
-	public function testWillChangeInPhase1RS512TokenCrashesWhenTheJwkHasNoAlg() {
-		$this->assertCrashesWithEmptyKeyOutsideTheInvalidTokenException( 'validRS512WhenJwkHasNoAlg' );
-		$this->assertSame(
-			array_merge( [ [ E_WARNING, 'Undefined property: stdClass::$alg' ] ], $this->missingXMemberErrors() ),
-			$this->php_errors
-		);
+		$this->expectException( Authress_Sso_Login_InvalidIdTokenException::class );
+		$manager->decode_id_token( $id_token );
 	}
 
 	public function testEdDSATokenIsAcceptedWhenTheJwksAlsoContainsAnAkpKey() {
@@ -224,34 +255,6 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 	}
 
 	/**
-	 * @testWith ["validES384"]
-	 *           ["validES512"]
-	 */
-	public function testWillChangeInPhase1EcTokenIsRejectedOnlyAsSignerMismatchAfterTheEcXCoordinateIsReadAsAnEd25519Key( $token_name ) {
-		$this->assertRejectedWithLoggedError( $token_name, self::SIGNER_MISMATCH );
-		$this->assertSame( [], $this->php_errors );
-	}
-
-	/**
-	 * @testWith ["validES384WhenJwkHasNoAlg"]
-	 *           ["validES512WhenJwkHasNoAlg"]
-	 */
-	public function testWillChangeInPhase1EcTokenWhenTheJwkHasNoAlgIsRejectedAsSignerMismatchFromTheEdDSABranch( $token_name ) {
-		$this->assertRejectedWithLoggedError( $token_name, self::SIGNER_MISMATCH );
-		$this->assertSame( [ [ E_WARNING, 'Undefined property: stdClass::$alg' ] ], $this->php_errors );
-	}
-
-	/**
-	 * @testWith ["validMlDsa65"]
-	 *           ["validMlDsa87"]
-	 *           ["validRS256With3072BitKey"]
-	 */
-	public function testWillChangeInPhase1TokenCrashesBecauseTheKeyIsReadAsAnEd25519Key( $token_name ) {
-		$this->assertCrashesWithEmptyKeyOutsideTheInvalidTokenException( $token_name );
-		$this->assertSame( $this->missingXMemberErrors(), $this->php_errors );
-	}
-
-	/**
 	 * @testWith ["validRS512With3072BitKey"]
 	 *           ["validRS512With8192BitKey"]
 	 */
@@ -262,7 +265,7 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 		$this->assertSame( [], $this->php_errors );
 	}
 
-	public function testWillChangeInPhase1ValidRS512TokenAboveThe8192BitCeilingIsAccepted() {
+	public function testWillChangeInPhase2ValidRS512TokenAboveThe8192BitCeilingIsAccepted() {
 		$claims = $this->decode( 'validRS512With8200BitKey' );
 
 		$this->assertSame( 'user_fixture', $claims->sub );

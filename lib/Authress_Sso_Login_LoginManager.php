@@ -361,31 +361,48 @@ class Authress_Sso_Login_LoginManager {
 		$configured_issuer = rtrim( (string) $this->a0_options->get('customDomain'), '/' );
 
 		$config = Configuration::forUnsecuredSigner();
-		$token = $config->parser()->parse($id_token);
+		try {
+			$token = $config->parser()->parse( (string) $id_token );
+		} catch ( InvalidArgumentException $e ) {
+			authress_debug_log( '   Malformed ID token: ' . $e->getMessage() );
+			throw new Authress_Sso_Login_InvalidIdTokenException( $e );
+		}
 		$keyId = $token->headers()->get('kid');
 
 		$keys = $this->fetch_jwks( $configured_issuer );
 
-		$jwk = null;
-		$signer = null;
-		foreach ( $keys as $element ) {
-			if ( $keyId !== $element->kid ) {
-				continue;
-			}
-
-			if ($element->alg === 'RS512') {
-				$signer = new Signer\Rsa\Sha512();
-				$jwkConverter = new CoderCat\JWKToPEM\JWKConverter();
-				$jwk = InMemory::plainText($jwkConverter->toPEM(json_decode(wp_json_encode($element), true)));
-			} else {
-				$signer = new Signer\Eddsa();
-				$jwk = InMemory::plainText(base64_decode(strtr($element->x, '-_', '+/')), true);
+		// Authress adds new key types to the JWKS over time, so only the entry matching the kid is ever interpreted.
+		$element = null;
+		foreach ( is_array( $keys ) ? $keys : [] as $candidate ) {
+			if ( is_object( $candidate ) && isset( $candidate->kid ) && is_string( $candidate->kid ) && $candidate->kid === $keyId ) {
+				$element = $candidate;
+				break;
 			}
 		}
 
-		if (empty($jwk) || $jwk === null) {
+		if ( null === $element ) {
 			authress_debug_log('   No $JWK found: ' . wp_json_encode($keys));
 			throw new Authress_Sso_Login_InvalidIdTokenException();
+		}
+
+		$key_type  = isset( $element->kty ) && is_string( $element->kty ) ? $element->kty : null;
+		$algorithm = self::resolve_algorithm( $element );
+		// Older plugin versions only read alg and x, so an EdDSA key without kty must keep verifying.
+		if ( 'RS512' === $algorithm && 'RSA' === $key_type ) {
+			$signer       = new Signer\Rsa\Sha512();
+			$jwkConverter = new CoderCat\JWKToPEM\JWKConverter();
+			try {
+				$jwk = InMemory::plainText( $jwkConverter->toPEM( json_decode( wp_json_encode( $element ), true ) ) );
+			} catch ( Exception $e ) {
+				authress_debug_log( '   Invalid RSA JWK: ' . $e->getMessage() );
+				throw new Authress_Sso_Login_InvalidIdTokenException( $e );
+			}
+		} elseif ( 'EdDSA' === $algorithm && ( null === $key_type || 'OKP' === $key_type ) && isset( $element->x ) && is_string( $element->x ) && '' !== $element->x ) {
+			$signer = new Signer\Eddsa();
+			$jwk    = InMemory::plainText( base64_decode( strtr( $element->x, '-_', '+/' ) ), true );
+		} else {
+			authress_debug_log( "   Unsupported JWK algorithm: {$algorithm} for kty {$key_type}" );
+			throw new Authress_Sso_Login_UnsupportedAlgorithmException( $algorithm, $key_type );
 		}
 
 		$config->setValidationConstraints(
@@ -418,7 +435,29 @@ class Authress_Sso_Login_LoginManager {
 		]);
 
 		$response = $client->request('GET', '/.well-known/openid-configuration/jwks');
-		return json_decode($response->getBody()->getContents())->keys;
+		$jwks = json_decode($response->getBody()->getContents());
+		return is_object( $jwks ) && isset( $jwks->keys ) && is_array( $jwks->keys ) ? $jwks->keys : [];
+	}
+
+	/**
+	 * The algorithm always comes from the JWK, the token header never selects it. A JWK without an alg uses the Authress default for its key type.
+	 *
+	 * @param object $element - The JWK matching the token kid.
+	 *
+	 * @return string|null
+	 */
+	private static function resolve_algorithm( $element ) {
+		if ( isset( $element->alg ) && is_string( $element->alg ) && '' !== $element->alg ) {
+			return $element->alg;
+		}
+		$key_type = $element->kty ?? null;
+		if ( 'OKP' === $key_type && 'Ed25519' === ( $element->crv ?? null ) ) {
+			return 'EdDSA';
+		}
+		if ( 'RSA' === $key_type ) {
+			return 'RS512';
+		}
+		return null;
 	}
 
 	/**
