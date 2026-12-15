@@ -127,8 +127,25 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 	 * @testWith ["validRS256With2048BitKey"]
 	 *           ["validRS256With3072BitKey"]
 	 */
-	public function testWillChangeInPhase2ValidRS256TokenIsRejectedAsUnsupported( $token_name ) {
-		$this->assertUnsupported( $token_name, 'RS256', 'RSA' );
+	public function testValidRS256TokenIsAccepted( $token_name ) {
+		$claims = $this->decode( $token_name );
+
+		$this->assertSame( 'user_fixture', $claims->sub );
+		$this->assertSame( [], $this->php_errors );
+	}
+
+	/**
+	 * @testWith ["validRS512With1024BitKey", 1024]
+	 *           ["validRS512With8200BitKey", 8200]
+	 */
+	public function testRsaTokenOutsideTheKeySizeBoundsIsRejected( $token_name, $modulus_bits ) {
+		try {
+			$this->decode( $token_name );
+			$this->fail( "$token_name was accepted." );
+		} catch ( Authress_Sso_Login_InvalidIdTokenException $e ) {
+			$this->assertSame( "RSA key size {$modulus_bits} bits is outside 2048 to 8192", $e->getMessage() );
+			$this->assertSame( [], $this->php_errors );
+		}
 	}
 
 	public function testValidES256TokenIsRejectedAsUnsupported() {
@@ -308,23 +325,5 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 		$this->assertSame( [], $this->php_errors );
 	}
 
-	public function testWillChangeInPhase2ValidRS512TokenAboveThe8192BitCeilingIsAccepted() {
-		$claims = $this->decode( 'validRS512With8200BitKey' );
 
-		$this->assertSame( 'user_fixture', $claims->sub );
-		$this->assertSame( [], $this->php_errors );
-	}
-
-	public function testValidRS512TokenBelowThe2048BitFloorIsRejectedByTheJwtLibraryKeyLengthGuard() {
-		try {
-			$this->decode( 'validRS512With1024BitKey' );
-			$this->fail( 'validRS512With1024BitKey was accepted.' );
-		} catch ( Authress_Sso_Login_InvalidIdTokenException $e ) {
-			$this->assertStringStartsWith(
-				'Lcobucci\JWT\Signer\InvalidKeyProvided: Key provided is shorter than 2048 bits, only 1024 bits provided',
-				$e->getMessage()
-			);
-			$this->assertSame( [], $this->php_errors );
-		}
-	}
 }

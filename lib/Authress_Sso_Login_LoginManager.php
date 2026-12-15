@@ -388,8 +388,14 @@ class Authress_Sso_Login_LoginManager {
 		$key_type  = isset( $element->kty ) && is_string( $element->kty ) ? $element->kty : null;
 		$algorithm = self::resolve_algorithm( $element );
 		// Older plugin versions only read alg and x, so an EdDSA key without kty must keep verifying.
-		if ( 'RS512' === $algorithm && 'RSA' === $key_type ) {
-			$signer       = new Signer\Rsa\Sha512();
+		if ( ( 'RS256' === $algorithm || 'RS512' === $algorithm ) && 'RSA' === $key_type ) {
+			$modulus      = is_string( $element->n ?? null ) ? ltrim( (string) base64_decode( strtr( $element->n, '-_', '+/' ), true ), "\x00" ) : '';
+			$modulus_bits = '' === $modulus ? 0 : ( strlen( $modulus ) - 1 ) * 8 + strlen( decbin( ord( $modulus[0] ) ) );
+			if ( $modulus_bits < 2048 || $modulus_bits > 8192 ) {
+				authress_debug_log( "   RSA key size {$modulus_bits} bits is outside 2048 to 8192" );
+				throw new Authress_Sso_Login_InvalidIdTokenException( "RSA key size {$modulus_bits} bits is outside 2048 to 8192" );
+			}
+			$signer       = 'RS256' === $algorithm ? new Signer\Rsa\Sha256() : new Signer\Rsa\Sha512();
 			$jwkConverter = new CoderCat\JWKToPEM\JWKConverter();
 			try {
 				$jwk = InMemory::plainText( $jwkConverter->toPEM( json_decode( wp_json_encode( $element ), true ) ) );
