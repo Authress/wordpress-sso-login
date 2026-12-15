@@ -400,6 +400,14 @@ class Authress_Sso_Login_LoginManager {
 		} elseif ( 'EdDSA' === $algorithm && ( null === $key_type || 'OKP' === $key_type ) && isset( $element->x ) && is_string( $element->x ) && '' !== $element->x ) {
 			$signer = new Signer\Eddsa();
 			$jwk    = InMemory::plainText( base64_decode( strtr( $element->x, '-_', '+/' ) ), true );
+		} elseif ( ( 'ES384' === $algorithm && 'EC' === $key_type && 'P-384' === ( $element->crv ?? null ) ) || ( 'ES512' === $algorithm && 'EC' === $key_type && 'P-521' === ( $element->crv ?? null ) ) ) {
+			$signer = 'ES384' === $algorithm ? Signer\Ecdsa\Sha384::create() : Signer\Ecdsa\Sha512::create();
+			$pem    = self::ec_jwk_to_pem( $element );
+			if ( null === $pem ) {
+				authress_debug_log( '   Invalid EC JWK coordinates' );
+				throw new Authress_Sso_Login_InvalidIdTokenException();
+			}
+			$jwk = InMemory::plainText( $pem );
 		} else {
 			authress_debug_log( "   Unsupported JWK algorithm: {$algorithm} for kty {$key_type}" );
 			throw new Authress_Sso_Login_UnsupportedAlgorithmException( $algorithm, $key_type );
@@ -457,7 +465,40 @@ class Authress_Sso_Login_LoginManager {
 		if ( 'RSA' === $key_type ) {
 			return 'RS512';
 		}
+		// P-256 has no default, ES256 is not verified.
+		if ( 'EC' === $key_type && 'P-384' === ( $element->crv ?? null ) ) {
+			return 'ES384';
+		}
+		if ( 'EC' === $key_type && 'P-521' === ( $element->crv ?? null ) ) {
+			return 'ES512';
+		}
 		return null;
+	}
+
+	/**
+	 * JWS ECDSA keys are an uncompressed point, so the PEM is the fixed SubjectPublicKeyInfo prefix for the curve followed by 0x04 || x || y.
+	 *
+	 * @param object $element - A P-384 or P-521 JWK.
+	 *
+	 * @return string|null The PEM, or null when the coordinates are not valid for the curve.
+	 */
+	private static function ec_jwk_to_pem( $element ) {
+		$prefixes = [
+			'P-384' => [ '3076301006072a8648ce3d020106052b81040022036200', 48 ],
+			'P-521' => [ '30819b301006072a8648ce3d020106052b8104002303818600', 66 ],
+		];
+		if ( ! isset( $element->x, $element->y ) || ! is_string( $element->x ) || ! is_string( $element->y ) ) {
+			return null;
+		}
+		list( $prefix, $coordinate_length ) = $prefixes[ $element->crv ];
+		$x = base64_decode( strtr( $element->x, '-_', '+/' ), true );
+		$y = base64_decode( strtr( $element->y, '-_', '+/' ), true );
+		if ( false === $x || false === $y || strlen( $x ) !== $coordinate_length || strlen( $y ) !== $coordinate_length ) {
+			return null;
+		}
+		$der = hex2bin( $prefix ) . "\x04" . $x . $y;
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- PEM armor is base64 of the DER by definition.
+		return "-----BEGIN PUBLIC KEY-----\n" . chunk_split( base64_encode( $der ), 64, "\n" ) . "-----END PUBLIC KEY-----\n";
 	}
 
 	/**

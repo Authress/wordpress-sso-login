@@ -145,13 +145,56 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 	}
 
 	/**
-	 * @testWith ["validES384", "ES384"]
-	 *           ["validES512", "ES512"]
-	 *           ["validES384WhenJwkHasNoAlg", null]
-	 *           ["validES512WhenJwkHasNoAlg", null]
+	 * @testWith ["validES384"]
+	 *           ["validES512"]
+	 *           ["validES384WhenJwkHasNoAlg"]
+	 *           ["validES512WhenJwkHasNoAlg"]
 	 */
-	public function testWillChangeInPhase1EcTokenIsRejectedAsUnsupported( $token_name, $algorithm ) {
-		$this->assertUnsupported( $token_name, $algorithm, 'EC' );
+	public function testEcTokenIsAccepted( $token_name ) {
+		$claims = $this->decode( $token_name );
+
+		$this->assertSame( 'user_fixture', $claims->sub );
+		$this->assertSame( [], $this->php_errors );
+	}
+
+	private function decode_with_keys( $id_token, $keys ) {
+		$options = $this->createMock( Authress_Sso_Login_Options::class );
+		$options->method( 'get' )->with( 'customDomain' )->willReturn( self::$fixtures->issuer );
+		$manager = new JwksStubLoginManager( $this->createMock( Authress_Sso_Login_UsersRepo::class ), $options, $keys );
+		return $manager->decode_id_token( $id_token );
+	}
+
+	private static function jwk_of( $variant, $kid ) {
+		return clone current( array_filter( self::$fixtures->jwks->$variant->keys, fn ( $key ) => $kid === $key->kid ) );
+	}
+
+	public function testEcKeyWhoseDeclaredAlgDoesNotMatchItsCurveIsRejectedAsUnsupported() {
+		$key      = self::jwk_of( 'jwksEcWithAlg', 'es384-1' );
+		$key->alg = 'ES512';
+		try {
+			$this->decode_with_keys( self::$fixtures->tokens->validES384->token, [ $key ] );
+			$this->fail( 'The mismatched key was accepted.' );
+		} catch ( Authress_Sso_Login_UnsupportedAlgorithmException $e ) {
+			$this->assertSame( 'ES512', $e->algorithm );
+		}
+	}
+
+	public function testP256KeyWithoutAnAlgIsRejectedAsUnsupportedBecauseP256HasNoDefault() {
+		$key = self::jwk_of( 'jwksAllWithAlg', 'es256-1' );
+		unset( $key->alg );
+		try {
+			$this->decode_with_keys( self::$fixtures->tokens->validES256->token, [ $key ] );
+			$this->fail( 'The P-256 key was accepted.' );
+		} catch ( Authress_Sso_Login_UnsupportedAlgorithmException $e ) {
+			$this->assertNull( $e->algorithm );
+		}
+	}
+
+	public function testEs384TokenWithATamperedSignatureIsRejected() {
+		list( $header, $body, $signature ) = explode( '.', self::$fixtures->tokens->validES384->token );
+		$tampered = "$header.$body." . ( 'A' === $signature[0] ? 'B' : 'A' ) . substr( $signature, 1 );
+		$this->expectException( Authress_Sso_Login_InvalidIdTokenException::class );
+		$this->decode_with_keys( $tampered, [ self::jwk_of( 'jwksEcWithAlg', 'es384-1' ) ] );
 	}
 
 	/**
