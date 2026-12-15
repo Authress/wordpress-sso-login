@@ -29,6 +29,17 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 		'headerAlgDiffersFromJwkAlg',
 		'headerAlgRS256ForRS512Key',
 		'algNoneUnsigned',
+		'validES384',
+		'validES512',
+		'validES384WhenJwkHasNoAlg',
+		'validES512WhenJwkHasNoAlg',
+		'validMlDsa65',
+		'validMlDsa87',
+		'validRS512With1024BitKey',
+		'validRS512With3072BitKey',
+		'validRS512With8192BitKey',
+		'validRS512With8200BitKey',
+		'validRS256With3072BitKey',
 	];
 
 	private const SIGNER_MISMATCH    = "Invalid user authentication token:The token violates some mandatory constraints, details:\n- Token signer mismatch";
@@ -210,5 +221,64 @@ class PqcCharacterizationIdTokenTest extends TestCase {
 
 	public function testAlgNoneUnsignedTokenIsRejected() {
 		$this->assertRejectedWithLoggedError( 'algNoneUnsigned', self::SIGNER_MISMATCH );
+	}
+
+	/**
+	 * @testWith ["validES384"]
+	 *           ["validES512"]
+	 */
+	public function testWillChangeInPhase1EcTokenIsRejectedOnlyAsSignerMismatchAfterTheEcXCoordinateIsReadAsAnEd25519Key( $token_name ) {
+		$this->assertRejectedWithLoggedError( $token_name, self::SIGNER_MISMATCH );
+		$this->assertSame( [], $this->php_errors );
+	}
+
+	/**
+	 * @testWith ["validES384WhenJwkHasNoAlg"]
+	 *           ["validES512WhenJwkHasNoAlg"]
+	 */
+	public function testWillChangeInPhase1EcTokenWhenTheJwkHasNoAlgIsRejectedAsSignerMismatchFromTheEdDSABranch( $token_name ) {
+		$this->assertRejectedWithLoggedError( $token_name, self::SIGNER_MISMATCH );
+		$this->assertSame( [ [ E_WARNING, 'Undefined property: stdClass::$alg' ] ], $this->php_errors );
+	}
+
+	/**
+	 * @testWith ["validMlDsa65"]
+	 *           ["validMlDsa87"]
+	 *           ["validRS256With3072BitKey"]
+	 */
+	public function testWillChangeInPhase1TokenCrashesBecauseTheKeyIsReadAsAnEd25519Key( $token_name ) {
+		$this->assertCrashesWithEmptyKeyOutsideTheInvalidTokenException( $token_name );
+		$this->assertSame( $this->missingXMemberErrors(), $this->php_errors );
+	}
+
+	/**
+	 * @testWith ["validRS512With3072BitKey"]
+	 *           ["validRS512With8192BitKey"]
+	 */
+	public function testValidRS512TokenWithinTheKeySizeBoundsIsAccepted( $token_name ) {
+		$claims = $this->decode( $token_name );
+
+		$this->assertSame( 'user_fixture', $claims->sub );
+		$this->assertSame( [], $this->php_errors );
+	}
+
+	public function testWillChangeInPhase1ValidRS512TokenAboveThe8192BitCeilingIsAccepted() {
+		$claims = $this->decode( 'validRS512With8200BitKey' );
+
+		$this->assertSame( 'user_fixture', $claims->sub );
+		$this->assertSame( [], $this->php_errors );
+	}
+
+	public function testValidRS512TokenBelowThe2048BitFloorIsRejectedByTheJwtLibraryKeyLengthGuard() {
+		try {
+			$this->decode( 'validRS512With1024BitKey' );
+			$this->fail( 'validRS512With1024BitKey was accepted.' );
+		} catch ( Authress_Sso_Login_InvalidIdTokenException $e ) {
+			$this->assertStringStartsWith(
+				'Lcobucci\JWT\Signer\InvalidKeyProvided: Key provided is shorter than 2048 bits, only 1024 bits provided',
+				$e->getMessage()
+			);
+			$this->assertSame( [], $this->php_errors );
+		}
 	}
 }
